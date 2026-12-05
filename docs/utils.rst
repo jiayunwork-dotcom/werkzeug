@@ -25,6 +25,50 @@ General Helpers
 
 .. autofunction:: send_from_directory
 
+.. autoclass:: DeliveryLedger
+   :members:
+
+Delivery Accounting
+-------------------
+
+:func:`send_file` can optionally record the byte ranges the server permits
+to deliver through a :class:`DeliveryLedger` backed by a shared SQLite file.
+Pass ``delivery=(ledger, key)`` and use a non-empty ASCII alphanumeric
+``etag`` as the ``tag``. The same ``(key, tag)`` combination counts each file
+byte only once; a chunk that extends the covered range creates the next
+revision, while a fully overlapping chunk is returned without changing the
+revision.
+
+.. code-block:: python
+
+    from werkzeug.utils import DeliveryLedger, send_file
+
+    ledger = DeliveryLedger("delivery.sqlite3")
+
+    def download(environ, start_response):
+        response = send_file(
+            "video.mp4",
+            environ,
+            etag="video1",
+            delivery=(ledger, "video"),
+        )
+        return response(environ, start_response)
+
+    # After the response iterator has been consumed:
+    ledger.coverage("video", "video1")
+    # (revision, covered_bytes, file_total_bytes)
+    ledger.coverage("video", "video1", revision=1)
+    # Coverage recorded at the first revision.
+
+Accounting happens per non-empty chunk as the WSGI iterator is advanced,
+after the chunk's interval is committed and before the chunk is returned.
+``GET`` ``200`` responses start at byte ``0`` and ``GET`` ``206`` responses
+start at the ``Content-Range`` start. ``HEAD``, ``304``, and ``416``
+responses, reading response attributes, or only obtaining the WSGI iterator
+do not record anything. Committed progress survives early closes and process
+exits and can be queried after reopening the database, including from another
+process.
+
 .. autofunction:: import_string
 
 .. autofunction:: find_modules

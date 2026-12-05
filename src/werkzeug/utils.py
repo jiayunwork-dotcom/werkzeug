@@ -5,7 +5,10 @@ import mimetypes
 import os
 import pkgutil
 import re
+import sqlite3
+import stat
 import sys
+import threading
 import typing as t
 import unicodedata
 from datetime import datetime
@@ -26,6 +29,8 @@ from .security import safe_join
 from .wsgi import wrap_file
 
 if t.TYPE_CHECKING:
+    from types import TracebackType
+
     from _typeshed.wsgi import WSGIEnvironment
 
     from .wrappers.request import Request
@@ -35,6 +40,20 @@ _T = t.TypeVar("_T")
 
 _entity_re = re.compile(r"&([^;]+);")
 _filename_ascii_strip_re = re.compile(r"[^A-Za-z0-9_.-]")
+_delivery_token_re = re.compile(r"[A-Za-z0-9]+")
+
+
+def _is_delivery_token(value: str) -> bool:
+    """Return ``True`` if *value* is a non-empty ASCII alphanumeric string."""
+    return _delivery_token_re.fullmatch(value) is not None
+
+
+def _validate_delivery_token(value: t.Any, name: str) -> str:
+    if not isinstance(value, str) or not _is_delivery_token(value):
+        raise ValueError(
+            f"{name} must be a non-empty ASCII alphanumeric string, got {value!r}."
+        )
+    return value
 
 
 class cached_property(property, t.Generic[_T]):
@@ -309,6 +328,380 @@ def append_slash_redirect(environ: WSGIEnvironment, code: int = 308) -> Response
     return redirect(new_path, code)
 
 
+class DeliveryLedger:
+    """A SQLite-backed ledger of the byte ranges a server has permitted
+    to be delivered.
+
+    The database is a regular SQLite file, so the same ledger can be shared
+    by multiple processes and reopened later to inspect committed revisions.
+    Each ``(key, tag)`` pair tracks the union of byte ranges that have been
+    recorded. A chunk that adds new bytes increments the revision, starting
+    at ``1``; a chunk that is fully covered by previously recorded ranges is
+    returned unchanged and does not create a revision.
+
+    The ledger records that delivery was *authorized* by the server when a
+    non-empty chunk was successfully committed, not that the client received
+    the bytes. Progress committed before a read failure, an early close, or
+    a process exit remains valid.
+
+    Pass an instance together with a caller-chosen ``key`` to
+    :func:`send_file` via ``delivery=(ledger, key)`` and pass the caller-chosen
+    ``tag`` as ``etag``. Both must be non-empty ASCII alphanumeric strings.
+    The caller must ensure that the file bytes for a given ``tag`` never
+    change.
+
+    .. code-block:: python
+
+        from werkzeug.utils import DeliveryLedger, send_file
+
+        ledger = DeliveryLedger("delivery.sqlite3")
+
+        def application(environ, start_response):
+            response = send_file(
+                "video.mp4",
+                environ,
+                etag="video1",
+                delivery=(ledger, "video"),
+            )
+            return response(environ, start_response)
+
+        # After the response iterator has produced chunks:
+        ledger.coverage("video", "video1")
+        # (revision, covered_bytes, file_size)
+        ledger.coverage("video", "video1", revision=1)
+        # The coverage recorded after the first extending chunk.
+
+    :param db_path: Path to the SQLite database file. Parent directories
+        must already exist.
+    """
+
+    def __init__(self, db_path: str | os.PathLike[str]) -> None:
+        self._db_path = os.fspath(db_path)
+        self._lock = threading.Lock()
+        # One connection per ledger instance. check_same_thread=False lets a
+        # shared instance be used from worker threads; every use is serialized
+        # by ``_lock``. Separate instances and processes coordinate through
+        # SQLite file locks.
+        self._conn = sqlite3.connect(
+            self._db_path,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        # WAL lets queries proceed while another connection commits a chunk.
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=30000")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._create_schema()
+
+    def _create_schema(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS delivery_files (
+                key   TEXT NOT NULL,
+                tag   TEXT NOT NULL,
+                size  INTEGER NOT NULL,
+                PRIMARY KEY (key, tag)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE IF NOT EXISTS delivery_ranges (
+                key    TEXT NOT NULL,
+                tag    TEXT NOT NULL,
+                start  INTEGER NOT NULL,
+                stop   INTEGER NOT NULL,
+                PRIMARY KEY (key, tag, start)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE IF NOT EXISTS delivery_revisions (
+                key       TEXT NOT NULL,
+                tag       TEXT NOT NULL,
+                revision  INTEGER NOT NULL,
+                covered   INTEGER NOT NULL,
+                PRIMARY KEY (key, tag, revision)
+            ) WITHOUT ROWID;
+            """
+        )
+
+    def record_chunk(
+        self, key: str, tag: str, start: int, stop: int, size: int
+    ) -> tuple[int, int]:
+        """Record the permitted delivery of the half-open interval
+        ``[start, stop)`` in a file of *size* bytes for ``(key, tag)``.
+
+        The interval is merged with the already recorded union of ranges.
+        If it adds bytes, a new revision is committed and
+        ``(revision, covered_bytes)`` is returned. If it is fully covered,
+        the latest revision and covered count are returned unchanged.
+
+        If the ``(key, tag)`` pair was already recorded with a different file
+        *size*, :exc:`ValueError` is raised and nothing is recorded. SQLite
+        failures propagate as :class:`sqlite3.Error`; the transaction is
+        rolled back.
+        """
+        key = _validate_delivery_token(key, "key")
+        tag = _validate_delivery_token(tag, "tag")
+
+        if (
+            isinstance(start, bool)
+            or not isinstance(start, int)
+            or isinstance(stop, bool)
+            or not isinstance(stop, int)
+            or isinstance(size, bool)
+            or not isinstance(size, int)
+            or start < 0
+            or stop <= start
+            or stop > size
+        ):
+            raise ValueError(
+                f"invalid chunk interval [{start}, {stop}) for file size {size}."
+            )
+
+        with self._lock:
+            conn = self._conn
+            try:
+                # IMMEDIATE takes the write lock up front so concurrent
+                # accounting calls are serialized into a total order. The
+                # file chunk has already been read by the caller before this
+                # method is called, so no file I/O happens under the lock.
+                conn.execute("BEGIN IMMEDIATE")
+
+                file_row = conn.execute(
+                    "SELECT size FROM delivery_files WHERE key = ? AND tag = ?",
+                    (key, tag),
+                ).fetchone()
+
+                if file_row is None:
+                    conn.execute(
+                        "INSERT INTO delivery_files (key, tag, size) VALUES (?, ?, ?)",
+                        (key, tag, size),
+                    )
+                elif int(file_row[0]) != size:
+                    raise ValueError(
+                        f"delivery file length for key={key!r} tag={tag!r} was"
+                        f" recorded as {file_row[0]} bytes but is {size} bytes"
+                        " for this chunk."
+                    )
+
+                latest_row = conn.execute(
+                    "SELECT revision, covered FROM delivery_revisions"
+                    " WHERE key = ? AND tag = ? ORDER BY revision DESC LIMIT 1",
+                    (key, tag),
+                ).fetchone()
+                current_revision = int(latest_row[0]) if latest_row is not None else 0
+                current_covered = int(latest_row[1]) if latest_row is not None else 0
+
+                # Ranges that overlap or are adjacent to the new interval.
+                touching = conn.execute(
+                    "SELECT start, stop FROM delivery_ranges"
+                    " WHERE key = ? AND tag = ? AND stop >= ? AND start <= ?",
+                    (key, tag, start, stop),
+                ).fetchall()
+
+                new_bytes = stop - start
+                merged_start = start
+                merged_stop = stop
+
+                for range_start, range_stop in touching:
+                    range_start = int(range_start)
+                    range_stop = int(range_stop)
+                    intersection = min(stop, range_stop) - max(start, range_start)
+                    if intersection > 0:
+                        new_bytes -= intersection
+                    if range_start < merged_start:
+                        merged_start = range_start
+                    if range_stop > merged_stop:
+                        merged_stop = range_stop
+
+                if new_bytes > 0:
+                    conn.executemany(
+                        "DELETE FROM delivery_ranges"
+                        " WHERE key = ? AND tag = ? AND start = ? AND stop = ?",
+                        [
+                            (key, tag, int(range_start), int(range_stop))
+                            for range_start, range_stop in touching
+                        ],
+                    )
+                    conn.execute(
+                        "INSERT INTO delivery_ranges (key, tag, start, stop)"
+                        " VALUES (?, ?, ?, ?)",
+                        (key, tag, merged_start, merged_stop),
+                    )
+
+                    revision = current_revision + 1
+                    covered = current_covered + new_bytes
+                    conn.execute(
+                        "INSERT INTO delivery_revisions"
+                        " (key, tag, revision, covered)"
+                        " VALUES (?, ?, ?, ?)",
+                        (key, tag, revision, covered),
+                    )
+                    conn.execute("COMMIT")
+                    return revision, covered
+
+                conn.execute("COMMIT")
+                return current_revision, current_covered
+            except BaseException:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def coverage(
+        self,
+        key: str,
+        tag: str,
+        revision: int | None = None,
+    ) -> tuple[int, int, int] | None:
+        """Return ``(revision, covered_bytes, file_total_bytes)`` for a
+        ``(key, tag)`` pair.
+
+        With ``revision=None`` (the default), the latest committed revision
+        is returned. With a positive integer *revision*, the coverage
+        recorded at that revision is returned; old revisions remain queryable
+        even after the whole file is covered. Return ``None`` when the pair
+        or the requested revision has no record.
+
+        :raises ValueError: if *key* or *tag* is not a non-empty ASCII
+            alphanumeric string, or *revision* is not ``None`` or a positive
+            integer.
+        """
+        key = _validate_delivery_token(key, "key")
+        tag = _validate_delivery_token(tag, "tag")
+
+        if revision is not None and (
+            isinstance(revision, bool) or not isinstance(revision, int) or revision < 1
+        ):
+            raise ValueError("revision must be a positive integer or None.")
+
+        with self._lock:
+            if revision is None:
+                row = self._conn.execute(
+                    "SELECT r.revision, r.covered, f.size"
+                    " FROM delivery_revisions AS r"
+                    " JOIN delivery_files AS f"
+                    " ON f.key = r.key AND f.tag = r.tag"
+                    " WHERE r.key = ? AND r.tag = ?"
+                    " ORDER BY r.revision DESC LIMIT 1",
+                    (key, tag),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT r.revision, r.covered, f.size"
+                    " FROM delivery_revisions AS r"
+                    " JOIN delivery_files AS f"
+                    " ON f.key = r.key AND f.tag = r.tag"
+                    " WHERE r.key = ? AND r.tag = ? AND r.revision = ?",
+                    (key, tag, revision),
+                ).fetchone()
+
+        if row is None:
+            return None
+
+        return int(row[0]), int(row[1]), int(row[2])
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection."""
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> DeliveryLedger:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+
+class _DeliveryIterator:
+    """Account the non-empty chunks produced by the final response iterable.
+
+    The absolute file offset of each chunk is tracked from the response's
+    starting byte (``0`` for a 200 response, the ``Content-Range`` start for a
+    206 response). A chunk is returned from :meth:`__next__` only after its
+    interval has been committed to the ledger.
+    """
+
+    def __init__(
+        self,
+        iterable: t.Iterable[bytes],
+        ledger: DeliveryLedger,
+        key: str,
+        tag: str,
+        size: int,
+        start: int,
+    ) -> None:
+        self._iterator = iter(iterable)
+        self._ledger = ledger
+        self._key = key
+        self._tag = tag
+        self._size = size
+        self._position = start
+        self._closed = False
+
+    def __iter__(self) -> _DeliveryIterator:
+        return self
+
+    def __next__(self) -> bytes:
+        # Read the chunk from the file/upstream iterator first. No ledger
+        # lock is held while waiting for this read.
+        chunk = next(self._iterator)
+
+        if not chunk:
+            return chunk
+
+        start = self._position
+        stop = start + len(chunk)
+        # Raises sqlite3.Error or ValueError; in that case the chunk is not
+        # returned and the exception propagates to the WSGI server.
+        self._ledger.record_chunk(self._key, self._tag, start, stop, self._size)
+        self._position = stop
+        return chunk
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        close = getattr(self._iterator, "close", None)
+        if callable(close):
+            close()
+
+
+def _validate_delivery(
+    delivery: tuple[DeliveryLedger, str] | None,
+    etag: bool | str,
+    use_x_sendfile: bool,
+) -> tuple[DeliveryLedger, str, str] | None:
+    """Validate the ``delivery=(ledger, key)`` argument and return the
+    ledger, key, and tag (the string ``etag``)."""
+    if delivery is None:
+        return None
+
+    if not isinstance(delivery, tuple) or len(delivery) != 2:
+        raise ValueError(
+            "delivery must be a (DeliveryLedger, key) tuple, for example"
+            " delivery=(ledger, 'mykey')."
+        )
+
+    ledger, key = delivery
+
+    if not isinstance(ledger, DeliveryLedger):
+        raise ValueError("delivery ledger must be a DeliveryLedger instance.")
+
+    key = _validate_delivery_token(key, "delivery key")
+    tag = _validate_delivery_token(etag, "delivery tag (etag)")
+
+    if use_x_sendfile:
+        raise ValueError(
+            "delivery accounting cannot be combined with use_x_sendfile=True."
+        )
+
+    return ledger, key, tag
+
+
 def send_file(
     path_or_file: os.PathLike[str] | str | t.IO[bytes],
     environ: WSGIEnvironment,
@@ -322,6 +715,7 @@ def send_file(
     use_x_sendfile: bool = False,
     response_class: type[Response] | None = None,
     _root_path: os.PathLike[str] | str | None = None,
+    delivery: tuple[DeliveryLedger, str] | None = None,
 ) -> Response:
     """Send the contents of a file to the client.
 
@@ -369,6 +763,17 @@ def send_file(
         to :class:`~werkzeug.wrappers.Response`.
     :param _root_path: Do not use. For internal use only. Use
         :func:`send_from_directory` to safely send files under a path.
+    :param delivery: Optional ``(ledger, key)`` tuple used to record the
+        byte ranges the server permits delivering. *ledger* is a
+        :class:`DeliveryLedger` backed by a shared SQLite file and *key*
+        is a non-empty ASCII alphanumeric string identifying the file
+        series. The ``etag`` argument must be a non-empty ASCII
+        alphanumeric tag that identifies the file bytes; the caller must
+        guarantee that the bytes for a given tag are unchanged. Accounting
+        happens when the response iterator yields a non-empty chunk for a
+        ``GET`` ``200`` or ``206`` response. Omit it or pass ``None`` to
+        disable accounting and use the standard behavior. Cannot be combined
+        with ``use_x_sendfile=True``.
 
     .. versionchanged:: 2.0.2
         ``send_file`` only sets a detected ``Content-Encoding`` if
@@ -394,11 +799,16 @@ def send_file(
     .. versionchanged:: 2.0
         If an encoding is returned when guessing ``mimetype`` from
         ``download_name``, set the ``Content-Encoding`` header.
+
+    .. versionchanged:: 3.2
+        Added the *delivery* parameter and :class:`DeliveryLedger`.
     """
     if response_class is None:
         from .wrappers import Response
 
         response_class = Response
+
+    delivery_config = _validate_delivery(delivery, etag, use_x_sendfile)
 
     path: str | None = None
     file: t.IO[bytes] | None = None
@@ -418,11 +828,34 @@ def send_file(
         else:
             path = os.path.abspath(path_or_file)
 
-        stat = os.stat(path)
-        size = stat.st_size
-        mtime = stat.st_mtime
+        if delivery_config is not None:
+            try:
+                delivery_stat = os.stat(path)
+            except OSError as e:
+                raise ValueError(
+                    f"delivery path {path!r} must be an existing non-empty"
+                    " regular file."
+                ) from e
+
+            if not stat.S_ISREG(delivery_stat.st_mode) or delivery_stat.st_size <= 0:
+                raise ValueError(
+                    f"delivery path {path!r} must be a non-empty regular file."
+                )
+
+            file_stat = delivery_stat
+        else:
+            file_stat = os.stat(path)
+
+        size = file_stat.st_size
+        mtime = file_stat.st_mtime
     else:
         file = path_or_file
+
+    if delivery_config is not None and path is None:
+        raise ValueError(
+            "delivery accounting requires a path to a non-empty regular"
+            " file; file-like objects are not supported."
+        )
 
     if download_name is None and path is not None:
         download_name = os.path.basename(path)
@@ -524,6 +957,34 @@ def send_file(
         # status code and send the file anyway.
         if rv.status_code == 304:
             rv.headers.pop("x-sendfile", None)
+
+    if delivery_config is not None and environ.get("REQUEST_METHOD") == "GET":
+        ledger, key, tag = delivery_config
+        delivery_start: int | None = None
+
+        if rv.status_code == 200:
+            # A full response covers the file starting at byte 0.
+            delivery_start = 0
+        elif rv.status_code == 206:
+            # A range response covers exactly the Content-Range interval,
+            # whose stop is exclusive; accounting starts at its start.
+            content_range = rv.content_range
+            if content_range.start is not None:
+                delivery_start = content_range.start
+
+        if delivery_start is not None:
+            # Wrap the final iterable (which may already be a
+            # _RangeWrapper) so accounting sees the exact chunks handed to
+            # the WSGI server and their absolute file offsets. send_file
+            # always serves bytes in direct-passthrough mode here.
+            rv.response = _DeliveryIterator(
+                t.cast("t.Iterable[bytes]", rv.response),
+                ledger,
+                key,
+                tag,
+                size if size is not None else 0,
+                delivery_start,
+            )
 
     return rv
 

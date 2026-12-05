@@ -3,6 +3,20 @@
 Version 3.2.0
 -------------
 
+-   ``send_file`` accepts ``delivery=(ledger, key)`` where *ledger* is a new
+    :class:`~werkzeug.utils.DeliveryLedger` backed by a shared SQLite file.
+    When ``etag`` is a non-empty ASCII alphanumeric tag, each non-empty chunk
+    of a ``GET`` ``200`` (from byte 0) or ``GET`` ``206`` (from the
+    ``Content-Range`` start) response is recorded as a half-open byte
+    interval before the chunk is returned. Each ``(key, tag)`` pair counts
+    bytes only once; extending chunks increment a revision starting at 1,
+    fully overlapping chunks do not, and
+    :meth:`~werkzeug.utils.DeliveryLedger.coverage` queries the latest or a
+    specific revision. Invalid ``path``/``key``/``tag`` arguments or
+    ``use_x_sendfile=True`` raise ``ValueError``; a recorded file length that
+    differs from the current file raises ``ValueError`` when the chunk is
+    taken. ``HEAD``, ``304``, and ``416`` responses and mere access to the
+    response or WSGI iterator are not recorded.
 -   ``ProxyFix`` supports a strict CIDR-based trusted proxy chain through
     the new ``trusted_hops`` argument. It takes a non-empty list of
     IPv4/IPv6 CIDR strings ordered from the nearest proxy to the
