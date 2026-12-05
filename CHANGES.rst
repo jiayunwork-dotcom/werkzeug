@@ -1,5 +1,25 @@
 .. currentmodule:: werkzeug
 
+Version 3.2.0
+-------------
+
+-   ``ProxyFix`` supports a strict CIDR-based trusted proxy chain through
+    the new ``trusted_hops`` argument. It takes a non-empty list of
+    IPv4/IPv6 CIDR strings ordered from the nearest proxy to the
+    farthest, with host bits set to zero. Each request must carry the
+    same number of comma-separated items in ``X-Forwarded-For``,
+    ``X-Forwarded-Proto``, and ``X-Forwarded-Host``; the nearest hop is
+    checked against ``REMOTE_ADDR`` and the remaining hops against
+    ``X-Forwarded-For`` from right to left. Malformed or mismatched
+    chains receive a ``400`` response and the application is not called.
+    The verified client, original-order For list, scheme, and host are
+    fixed on the environ passed to the application.
+    ``ProxyFix.set_trusted_hops`` replaces the whole chain and returns
+    ``None``; invalid configuration or calling it in the legacy
+    count-based mode raises ``ValueError`` without changing the current
+    configuration. Omitting ``trusted_hops`` keeps the existing
+    ``x_for``/``x_proto``/``x_host``/``x_port``/``x_prefix`` behavior.
+
 Version 3.1.8
 -------------
 
